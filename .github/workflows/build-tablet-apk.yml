@@ -31,7 +31,7 @@ jobs:
   build-apk:
     name: Build arm64 Tablet APK
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 50
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -73,8 +73,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: runtime/.cache
-          key: runtime-downloads-v1-${{ hashFiles('runtime/build-runtime.sh', 'runtime/locks/**', 'runtime/tawcroot/source.json') }}
-          restore-keys: runtime-downloads-v1-
+          key: runtime-downloads-v2-${{ hashFiles('runtime/build-runtime.sh', 'runtime/lib/patch_agy_android.py', 'runtime/locks/**', 'runtime/tawcroot/source.json') }}
+          restore-keys: |
+            runtime-downloads-v2-
+            runtime-downloads-v1-
 
       - name: Build arm64 Linux runtime
         env:

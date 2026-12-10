@@ -55,6 +55,14 @@ SHMEM_VERSION="0.7"
 UBUNTU_EXTRA="${UBUNTU_EXTRA:-tzdata ca-certificates git}"   # extra noble debs (+ dependency closure)
 PYTHON_VERSION="${PYTHON_VERSION:-3.12.15}"
 PBS_RELEASE="${PBS_RELEASE:-20261021}"    # astral-sh/python-build-standalone release tag
+AGY_BUNDLE="${AGY_BUNDLE:-1}"             # bundle Android-patched Antigravity CLI (agy) into /opt/agy
+AGY_VERSION="${AGY_VERSION:-1.5.28}"      # pinned official version, or 'latest' to query live manifest
+AGY_PATCH_VA39="${AGY_PATCH_VA39:-1}"     # apply Android GKI VA39 + faccessat2 patch on arm64-v8a
+AGY_MANIFEST_BASE="${AGY_MANIFEST_BASE:-https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests}"
+AGY_URL_ARM64="${AGY_URL_ARM64:-https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.28-5974023193100288/linux-arm/cli_linux_arm64.tar.gz}"
+AGY_SHA512_ARM64="${AGY_SHA512_ARM64:-1e38c0ebd06af60180a5966bbae154679b96dd1532cb90e2ca812ca4b8f0ade8cee7d2fc81a8038424beadd3f557bfdc9b7f69db9ba9fe62806b169326f98d16}"
+AGY_URL_X64="${AGY_URL_X64:-https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.28-5974023193100288/linux-x64/cli_linux_x64.tar.gz}"
+AGY_SHA512_X64="${AGY_SHA512_X64:-011437903a2f6ecd91e7ad84730a8601429ae143efdbd3ffe1878147674bd5d083a692d6af5324dd85bb81806d7e78deacf0b97b2cb24e5a75711699597ebc11}"
 COMPRESS="${COMPRESS:-xz}"          # xz | gz
 XZ_PRESET="${XZ_PRESET:-6}"         # 8 MiB dictionary: modest memory for xz-java on phones
 XZ_THREADS="${XZ_THREADS:-4}"       # xz 5.8.1 -6, 136704-byte sample: -T1=408 B, -T2/-T4=416 B; threads can change bytes
@@ -93,10 +101,11 @@ declare -A PIN=(
 log() { printf '\033[1;34m[runtime %s]\033[0m %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 die() { printf '\033[1;31m[runtime] error:\033[0m %s\n' "$*" >&2; exit 1; }
 sha256() { sha256sum "$1" | cut -d' ' -f1; }
+sha512() { sha512sum "$1" | cut -d' ' -f1; }
 
 case "$RUNTIME_LAYERS" in 0|1) ;; *) die "RUNTIME_LAYERS must be 0 or 1" ;; esac
 
-for tool in curl sha256sum python3 tar xz; do
+for tool in curl sha256sum sha512sum python3 tar xz; do
   command -v "$tool" >/dev/null || die "missing host tool: $tool"
 done
 
@@ -252,6 +261,40 @@ python_dist() {  # $1 = aarch64|x86_64; echoes path
   fetch "$PBS_MIRROR/$PBS_RELEASE/$name" "$dir/$name" "$pin" \
     "$PBS_OFFICIAL/$PBS_RELEASE/$name"
   printf '%s' "$dir/$name"
+}
+
+# Official Antigravity CLI (agy) Linux tarball, verified by SHA-512.
+agy_dist() {  # $1 = abi (arm64-v8a|x86_64); echoes "version|tarball_path"
+  local abi="$1" platform url want ver
+  case "$abi" in
+    arm64-v8a) platform=linux_arm64; url="$AGY_URL_ARM64"; want="$AGY_SHA512_ARM64" ;;
+    x86_64)    platform=linux_amd64; url="$AGY_URL_X64";   want="$AGY_SHA512_X64" ;;
+    *) die "unsupported ABI for agy: $abi" ;;
+  esac
+  ver="$AGY_VERSION"
+  if [[ "$ver" == "latest" ]]; then
+    local mf="$CACHE/agy/manifest-$platform.json"
+    mkdir -p "$CACHE/agy"
+    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$mf" "$AGY_MANIFEST_BASE/$platform.json" \
+      || die "failed to fetch agy manifest for $platform"
+    ver="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$mf")"
+    url="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "$mf")"
+    want="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha512"])' "$mf")"
+  fi
+  local dir="$CACHE/agy/$ver"
+  local dest="$dir/cli_${platform}.tar.gz"
+  mkdir -p "$dir"
+  if [[ -f "$dest" && "$(sha512 "$dest")" == "$want" ]]; then
+    printf '%s|%s' "$ver" "$dest"
+    return 0
+  fi
+  log "download $url"
+  curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -sS -o "$dest.part" "$url" \
+    || { rm -f "$dest.part"; die "download failed for $dest"; }
+  local got; got="$(sha512 "$dest.part")" || { rm -f "$dest.part"; die "cannot checksum $dest"; }
+  [[ "$got" == "$want" ]] || { rm -f "$dest.part"; die "sha512 mismatch for $dest: got $got want $want"; }
+  mv "$dest.part" "$dest" || { rm -f "$dest.part"; die "cannot publish $dest"; }
+  printf '%s|%s' "$ver" "$dest"
 }
 
 # Node used to run npm on the build host (the official x64 build; never the foreign one).
@@ -479,22 +522,56 @@ PYEOF
   local pnpm_prefix="$work/pnpm-prefix"
   install_pnpm "$npm_cpu" "$pnpm_prefix"
 
+  # -- Antigravity CLI (agy) --
+  local agy_ver="" agy_bin=""
+  local -a agy_args=()
+  if [[ "$AGY_BUNDLE" == 1 ]]; then
+    local agy_meta agy_tar
+    agy_meta="$(agy_dist "$abi")"
+    agy_ver="${agy_meta%%|*}"
+    agy_tar="${agy_meta#*|}"
+    local agy_stage="$work/agy-stage"
+    rm -rf "$agy_stage"; mkdir -p "$agy_stage"
+    tar -xzf "$agy_tar" -C "$agy_stage" || die "failed to extract $agy_tar"
+    local raw_agy=""
+    if [[ -f "$agy_stage/agy" ]]; then
+      raw_agy="$agy_stage/agy"
+    elif [[ -f "$agy_stage/antigravity" ]]; then
+      raw_agy="$agy_stage/antigravity"
+    else
+      die "no agy/antigravity binary found inside $agy_tar"
+    fi
+    if [[ "$abi" == "arm64-v8a" && "$AGY_PATCH_VA39" == 1 ]]; then
+      log "patching agy $agy_ver for Android ARM64 (VA39 + faccessat2)"
+      python3 -I "$HERE/lib/patch_agy_android.py" "$raw_agy" "$work/agy-patched"
+      agy_bin="$work/agy-patched"
+    else
+      cp "$raw_agy" "$work/agy-bin"
+      chmod 0755 "$work/agy-bin"
+      agy_bin="$work/agy-bin"
+    fi
+    agy_args=(--agy "$agy_bin")
+  fi
+
   # -- runtimeVersion: hash of every input + the recipe itself --
   local lockfile="$LOCKS/dsh-$DSH_VERSION/package-lock.json"
   local pnpm_lockfile="$LOCKS/pnpm-$PNPM_VERSION/package-lock.json"
   local inputs_sha
   inputs_sha="$( {
-      echo "$RUNTIME_REVISION $abi $DSH_VERSION $NODE_VERSION $PNPM_VERSION $UBUNTU_VERSION $COMPRESS $XZ_PRESET $XZ_THREADS $PRUNE_DEV_METADATA $SOURCE_DATE_EPOCH $RUNTIME_LAYERS"
+      echo "$RUNTIME_REVISION $abi $DSH_VERSION $NODE_VERSION $PNPM_VERSION $UBUNTU_VERSION $AGY_BUNDLE $agy_ver $AGY_PATCH_VA39 $COMPRESS $XZ_PRESET $XZ_THREADS $PRUNE_DEV_METADATA $SOURCE_DATE_EPOCH $RUNTIME_LAYERS"
       sha256 "$base"; sha256 "$node"; sha256 "$python"; sha256sum "${extra_debs[@]}" | cut -d' ' -f1
       sha256 "$proot_deb"; sha256 "$talloc_deb"; sha256 "$shmem_deb"
       sha256 "$lockfile"; sha256 "$pnpm_lockfile"; sha256 "$HERE/lib/bridge_dependencies.py"
+      if [[ -n "$agy_bin" ]]; then
+        sha256 "$agy_bin"; sha256 "$HERE/lib/patch_agy_android.py"
+      fi
       # Preserve the reviewed pre-OHOS Android identity; changed Android inputs still invalidate it.
       python3 -I "$HERE/lib/android_recipe.py" --dsh-version "$DSH_VERSION"
     } | sha256sum | cut -c1-12 )"
   local runtime_version="${RUNTIME_REVISION}-dsh${DSH_VERSION}-node${NODE_VERSION}-ubuntu${UBUNTU_VERSION}-${inputs_sha}"
   local runtime_info
-  runtime_info="$(printf '{"runtimeVersion":"%s","abi":"%s","dshVersion":"%s","nodeVersion":"%s","pnpmVersion":"%s","ubuntuVersion":"%s","prootVersion":"%s","dshPatches":%s,"dshGoBridge":"%s"}' \
-    "$runtime_version" "$abi" "$DSH_VERSION" "$NODE_VERSION" "$PNPM_VERSION" "$UBUNTU_VERSION" "$PROOT_VERSION" \
+  runtime_info="$(printf '{"runtimeVersion":"%s","abi":"%s","dshVersion":"%s","agyVersion":"%s","nodeVersion":"%s","pnpmVersion":"%s","ubuntuVersion":"%s","prootVersion":"%s","dshPatches":%s,"dshGoBridge":"%s"}' \
+    "$runtime_version" "$abi" "$DSH_VERSION" "$agy_ver" "$NODE_VERSION" "$PNPM_VERSION" "$UBUNTU_VERSION" "$PROOT_VERSION" \
     "$(cat "$work/dsh-patches.json")" "$bridge_version")"
 
   # -- rootfs archive --
@@ -509,11 +586,11 @@ PYEOF
   "${PY[@]}" assemble --abi "$abi" --base "$base" --node "$node" --dsh-prefix "$prefix" --pnpm-prefix "$pnpm_prefix" \
     "${archive_args[@]}" --report "$out/build-report.json" --runtime-info "$runtime_info" \
     --compress "$COMPRESS" --xz-preset "$XZ_PRESET" --threads "$XZ_THREADS" --epoch "$SOURCE_DATE_EPOCH" "${prune[@]}" \
-    "${extra_debs[@]/#/--deb=}" --python "$python" --bridge "$bridge"
+    "${extra_debs[@]/#/--deb=}" --python "$python" --bridge "$bridge" "${agy_args[@]}"
 
   local versions
-  versions="$(printf '{"runtimeVersion":"%s","dshVersion":"%s","nodeVersion":"%s","pnpmVersion":"%s","ubuntuVersion":"%s","prootVersion":"%s","tallocVersion":"%s","androidShmemVersion":"%s","dshPatches":%s,"dshGoBridge":"%s","build":{"inputsSha256_12":"%s","ubuntuBaseSha256":"%s","nodeSha256":"%s","dshLockSha256":"%s","pnpmIntegrity":"%s","sourceDateEpoch":%s}}' \
-    "$runtime_version" "$DSH_VERSION" "$NODE_VERSION" "$PNPM_VERSION" "$UBUNTU_VERSION" "$PROOT_VERSION" "$TALLOC_VERSION" "$SHMEM_VERSION" \
+  versions="$(printf '{"runtimeVersion":"%s","dshVersion":"%s","agyVersion":"%s","nodeVersion":"%s","pnpmVersion":"%s","ubuntuVersion":"%s","prootVersion":"%s","tallocVersion":"%s","androidShmemVersion":"%s","dshPatches":%s,"dshGoBridge":"%s","build":{"inputsSha256_12":"%s","ubuntuBaseSha256":"%s","nodeSha256":"%s","dshLockSha256":"%s","pnpmIntegrity":"%s","sourceDateEpoch":%s}}' \
+    "$runtime_version" "$DSH_VERSION" "$agy_ver" "$NODE_VERSION" "$PNPM_VERSION" "$UBUNTU_VERSION" "$PROOT_VERSION" "$TALLOC_VERSION" "$SHMEM_VERSION" \
     "$(cat "$work/dsh-patches.json")" "$bridge_version" \
     "$inputs_sha" "$(sha256 "$base")" "$(sha256 "$node")" "$(sha256 "$lockfile")" "$PNPM_INTEGRITY" "$SOURCE_DATE_EPOCH")"
   "${PY[@]}" manifest --abi "$abi" --report "$out/build-report.json" --jnilibs "$work/jnilibs.json" \

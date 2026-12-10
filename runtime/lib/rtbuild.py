@@ -37,9 +37,9 @@ PNPM_BINS = {"pnpm": "pnpm.mjs", "pnpx": "pnpx.mjs", "pn": "pnpm.mjs", "pnx": "p
 # Only these app-owned paths may change during an engine upgrade. Python (including
 # pip packages), dpkg, /usr and the rest of /usr/local remain the user's system.
 ENGINE_PATHS = [
-    "opt/dsh", "opt/node", "opt/dsh-go", "etc/dsh-app",
+    "opt/dsh", "opt/node", "opt/dsh-go", "opt/agy", "etc/dsh-app",
     "etc/profile.d/dsh-app.sh", "usr/local/lib/node_modules/pnpm",
-] + ["usr/local/bin/" + name for name in ("dsh", "node", "npm", "npx", "corepack", *PNPM_BINS)]
+] + ["usr/local/bin/" + name for name in ("dsh", "agy", "node", "npm", "npx", "corepack", *PNPM_BINS)]
 
 
 def upgrade_descriptor(abi, ubuntu_version, base_sha, deb_shas, python_sha):
@@ -992,7 +992,7 @@ def bridge_shared_rows():
                         "name: %s/lib/companion/full-context.js" % DSH_GO_BRIDGE)
 
 
-def overlay_entries(runtime_info, with_python=False, with_pnpm=False, with_bridge=False):
+def overlay_entries(runtime_info, with_python=False, with_pnpm=False, with_bridge=False, with_agy=False):
     """Files dsh-app adds to the rootfs. Kept here so the recipe lives in one place."""
     E = {}
 
@@ -1105,6 +1105,18 @@ def overlay_entries(runtime_info, with_python=False, with_pnpm=False, with_bridg
           "# dsh-app: PyPI mirror for users in China (change or delete to use pypi.org).\n"
           "[global]\nindex-url = https://pypi.tuna.tsinghua.edu.cn/simple\n"
           "disable-pip-version-check = true\n")
+    if with_agy:
+        f("usr/local/bin/agy",
+          "#!/bin/sh\n"
+          "# dsh-tablet shim: run bundled Android-patched Antigravity CLI (agy).\n"
+          "export SSL_CERT_FILE=\"${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}\"\n"
+          "export GODEBUG=\"${GODEBUG:-netdns=go}\"\n"
+          "export AGY_CLI_DISABLE_AUTO_UPDATE=\"${AGY_CLI_DISABLE_AUTO_UPDATE:-1}\"\n"
+          "export SSH_CONNECTION=\"${SSH_CONNECTION:-127.0.0.1 0 127.0.0.1 0}\"\n"
+          "_agy_data=\"${ANTIGRAVITY_APP_DATA_DIR:-${GEMINI_CLI_HOME:-${HOME:-/root}/.gemini}/antigravity-cli}\"\n"
+          "mkdir -p \"$_agy_data\" 2>/dev/null || true\n"
+          "touch \"$_agy_data/last_check.timestamp\" 2>/dev/null || true\n"
+          "exec /opt/agy/agy \"$@\"\n", 0o755)
     return E
 
 
@@ -1188,7 +1200,7 @@ def write_archive(entries, out, args, *, layered=False):
         "uncompressedBytes": file_bytes,
         "counts": counts,
         "origins": {o: sum(1 for e in entries.values() if e.origin == o)
-                    for o in ("ubuntu", "deb", "python", "node", "dsh", "pnpm", "bridge", "overlay", "implicit")},
+                    for o in ("ubuntu", "deb", "python", "node", "dsh", "pnpm", "bridge", "agy", "overlay", "implicit")},
     }
 
 
@@ -1262,7 +1274,7 @@ def entry_statistics(entries):
                    for kind in ("dir", "file", "symlink")},
         "uncompressedBytes": sum(e.size() for e in entries.values() if e.kind == "file"),
         "origins": {origin: sum(e.origin == origin for e in entries.values())
-                    for origin in ("ubuntu", "deb", "python", "node", "dsh", "pnpm", "bridge", "overlay", "implicit")},
+                    for origin in ("ubuntu", "deb", "python", "node", "dsh", "pnpm", "bridge", "agy", "overlay", "implicit")},
     }
 
 
@@ -1593,10 +1605,13 @@ def cmd_assemble(args):
                  "pnpm", pnpm_drop_reason)
     if args.bridge:
         add_tree(args.bridge, DSH_GO_BRIDGE.lstrip("/"), "bridge", lambda rel, abi, prune: None)
+    if args.agy:
+        entries["opt/agy"] = Entry("dir", 0o755, origin="agy")
+        entries["opt/agy/agy"] = Entry("file", 0o755, path=args.agy, origin="agy")
 
     # 4. dsh-app overlay (wins over everything above)
     for p, e in overlay_entries(runtime_info, with_python=bool(args.python), with_pnpm=bool(args.pnpm_prefix),
-                                with_bridge=bool(args.bridge)).items():
+                                with_bridge=bool(args.bridge), with_agy=bool(args.agy)).items():
         entries[p] = e
 
     # 5. ELF audit + arch/libc pruning; Termux-style fixes for node-pty helpers
@@ -1850,6 +1865,7 @@ def cmd_manifest(args):
                         "inside the rootfs; no member lies under a symlink; setuid/setgid cleared; "
                         "uid/gid 0; sorted parent-before-child",
         "dshVersion": v["dshVersion"],
+        "agyVersion": v.get("agyVersion"),
         "nodeVersion": v["nodeVersion"],
         "pnpmVersion": v["pnpmVersion"],
         "ubuntuVersion": v["ubuntuVersion"],
@@ -1954,6 +1970,7 @@ def main():
     p.add_argument("--deb", action="append", help="extra .deb to unpack and register (no maintainer scripts)")
     p.add_argument("--python", help="python-build-standalone install_only tarball -> /opt/python")
     p.add_argument("--bridge", help="dsh-go-bridge package dir -> " + DSH_GO_BRIDGE + " (+ overlay row)")
+    p.add_argument("--agy", help="Antigravity CLI ELF binary -> /opt/agy/agy (+ /usr/local/bin/agy shim)")
     p.set_defaults(fn=cmd_assemble)
 
     p = sub.add_parser("manifest")
