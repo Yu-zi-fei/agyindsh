@@ -77,6 +77,13 @@ jobs:
           restore-keys: runtime-downloads-v1-
 
       - name: Build arm64 Linux runtime
+        env:
+          UBUNTU_MIRROR: https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release
+          UBUNTU_ARCHIVE_AMD64: http://archive.ubuntu.com/ubuntu
+          UBUNTU_ARCHIVE_ARM64: http://ports.ubuntu.com/ubuntu-ports
+          NODE_MIRROR: https://nodejs.org/dist
+          NPM_REGISTRY: https://registry.npmjs.org
+          PBS_MIRROR: https://github.com/astral-sh/python-build-standalone/releases/download
         run: bash runtime/build-runtime.sh arm64-v8a
 
       - name: Build libtawcroot.so
