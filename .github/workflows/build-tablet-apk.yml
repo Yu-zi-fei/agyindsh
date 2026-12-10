@@ -58,9 +58,15 @@ jobs:
           set -euo pipefail
           NDK_VER="$(python3 -c 'import json; print(json.load(open("runtime/tawcroot/source.json"))["ndkVersion"])')"
           echo "version=$NDK_VER" >> "$GITHUB_OUTPUT"
-          if [ ! -d "$ANDROID_HOME/ndk/$NDK_VER" ]; then
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VER" > /dev/null
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -d "$SDK_ROOT/ndk/$NDK_VER" ]; then
+            set +o pipefail
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            set -o pipefail
+            "$SDKMANAGER" --install "ndk;$NDK_VER"
           fi
+          echo "sdk=$SDK_ROOT" >> "$GITHUB_OUTPUT"
 
       - name: Restore runtime download cache
         id: runtime-cache
@@ -74,7 +80,7 @@ jobs:
         run: bash runtime/build-runtime.sh arm64-v8a
 
       - name: Build libtawcroot.so
-        run: python3 -I runtime/tawcroot/build.py --ndk "$ANDROID_HOME/ndk/${{ steps.ndk.outputs.version }}"
+        run: python3 -I runtime/tawcroot/build.py --ndk "${{ steps.ndk.outputs.sdk }}/ndk/${{ steps.ndk.outputs.version }}"
 
       - name: Verify runtime bundle
         run: python3 -I tooling/check_runtime_bundle.py arm64
