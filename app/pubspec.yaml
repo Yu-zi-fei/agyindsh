@@ -1,0 +1,44 @@
+name: dsh_app
+description: "DSH Tablet — Pure desktop DSH Web shell for Android tablets (OPPO Pad 4 Pro)"
+publish_to: 'none'
+version: 1.8.1+1
+
+environment:
+  sdk: ^3.13.4
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  intl: any
+
+  flutter_riverpod: ^3.4.3
+  shared_preferences: ^2.5.6
+  webview_flutter: ^4.14.1
+  webview_flutter_android: ^4.14.1
+  url_launcher: ^6.3.3
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+
+  fonts:
+    - family: JetBrainsMono
+      fonts:
+        - asset: assets/fonts/JetBrainsMono-Regular.ttf
+        - asset: assets/fonts/JetBrainsMono-Italic.ttf
+          style: italic
+        - asset: assets/fonts/JetBrainsMono-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/JetBrainsMono-Bold.ttf
+          weight: 700
+
+  assets:
+    - assets/web/dsh_web_back.js
+    - assets/engine/auth/
+    - assets/engine/auth/siwc/
